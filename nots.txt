@@ -1,0 +1,19 @@
+====================Models to download
+Recommended download list
+No.	Model / Tool	Kis kaam aayega?	Download
+1	Faster-Whisper	Voice ko text mein convert karega (STT)	Download
+2	Silero VAD	Voice aur silence detect karega	Download
+3	Qwen3 1.7B	AI ka brain, answers generate karega	Download
+4	Mithi v1 Edge	Hindi + English text ko voice mein badlega	Download
+5	Kokoro-82M	English voice generation experiment	Download
+
+=======================================================
+upporting software (not AI models)
+These are libraries/tools, not downloadable AI model weights.
+Name	Purpose	Official link
+Python 3.11	Programming	Download
+Ollama	Run local LLM	Download
+FFmpeg	Audio conversion	Download
+SoundDevice	Microphone recording	Docs
+SoundFile	Read/write audio files	Docs
+FastAPI	Backend	Docs
