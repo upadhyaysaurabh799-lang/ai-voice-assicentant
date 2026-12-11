@@ -1,336 +1,281 @@
 
-import re
-import time
+"""Microphone -> VAD -> Whisper -> Groq -> Mithi streaming assistant."""
+from __future__ import annotations
+
+import logging
+import os
 import queue
+import re
 import threading
-import numpy as np
+from pathlib import Path
 
 from backend.audio.vad import VoiceActivityDetector
-from backend.speech.stt import SpeechToText
 from backend.llm.brain import AIBrain
+from backend.speech.stt import SpeechToText
 from backend.speech.tts import TextToSpeech
 
+logger = logging.getLogger(__name__)
 
-# ==================================================
-# 1. INITIALIZATION
-# ==================================================
+SPEECH_QUEUE_SIZE = 3
+TTS_QUEUE_SIZE = 8
 
-print("Initializing AI Voice Assistant...\n")
-
-stt = SpeechToText(model_size="small")
-
-brain = AIBrain(
-    model="openai/gpt-oss-20b"
-)
-
-tts = TextToSpeech(
-    voice="ahana"
-)
-
-vad = VoiceActivityDetector()
+SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?।॥])\s+|\n+")
 
 
-# ==================================================
-# 2. GLOBAL QUEUES AND LOCKS
-# ==================================================
-
-# Completed user recordings
-speech_queue = queue.Queue(maxsize=10)
-
-# Prevent simultaneous playback
-playback_lock = threading.Lock()
-
-# Tracks whether assistant is currently responding
-assistant_busy = threading.Event()
-
-# Stop signal
-shutdown_event = threading.Event()
+def configure_logging():
+    level = getattr(
+        logging,
+        os.getenv("LOG_LEVEL", "INFO").upper(),
+        logging.INFO,
+    )
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        datefmt="%H:%M:%S",
+    )
 
 
-# ==================================================
-# 3. TTS WORKER
-# ==================================================
-
-def tts_worker(audio_queue):
-
-    
-
+# Thread 1: Generate audio in the background.
+def tts_synthesis_worker(text_queue, audio_queue, tts):
     while True:
-
-        item = audio_queue.get()
+        item = text_queue.get()
 
         try:
-
             if item is None:
-               
-                break
+                audio_queue.put(None)
+                return
 
             sentence, language = item
 
-        
-            
+            try:
+                audio = tts.generate(sentence, language=language)
 
-            start_time = time.time()
+                if audio is not None:
+                    audio_queue.put(audio)
 
-            audio = tts.generate(
-                sentence,
-                language=language
-            )
-
-            generation_time = time.time() - start_time
-
-            if audio is None:
-              
-                continue
-
-            audio = np.asarray(audio)
-
-        
-
-            playback_start = time.time()
-
-            with playback_lock:
-                tts.play(audio)
-
-            playback_time = time.time() - playback_start
-
-           
-
-        except Exception as error:
-
-            print("\n[TTS ERROR]:", repr(error))
+            except Exception:
+                logger.exception(
+                    "TTS synthesis failed for: %s", sentence
+                )
 
         finally:
+            text_queue.task_done()
 
+
+# Thread 2: Play audio independently.
+def tts_playback_worker(audio_queue, tts, playback_lock):
+    while True:
+        audio = audio_queue.get()
+
+        try:
+            if audio is None:
+                return
+
+            try:
+                with playback_lock:
+                    tts.play(audio)
+
+            except Exception:
+                logger.exception("TTS playback failed.")
+
+        finally:
             audio_queue.task_done()
 
 
-# ==================================================
-# 4. HANDLE USER SPEECH
-# ==================================================
+def handle_speech(
+    audio_path: Path,
+    stt: SpeechToText,
+    brain: AIBrain,
+    tts: TextToSpeech,
+    playback_lock: threading.Lock,
+):
+    text, detected_language = stt.transcribe(audio_path)
 
-def handle_speech(audio_path):
+    if not text or not text.strip():
+        logger.info("No clear speech detected.")
+        return
 
-    
-    
-    
+    print(f"\nYou: {text}\n")
+    print("Assistant: ", end="", flush=True)
 
-    assistant_busy.set()
+    tts_language = "hi" if detected_language == "hi" else "en"
 
-    audio_queue = queue.Queue()
+    # Separate queues for synthesis and playback.
+    text_queue = queue.Queue(maxsize=TTS_QUEUE_SIZE)
+    audio_queue = queue.Queue(maxsize=TTS_QUEUE_SIZE)
 
-    worker = None
+    # Start playback worker first.
+    playback_thread = threading.Thread(
+        target=tts_playback_worker,
+        args=(audio_queue, tts, playback_lock),
+        name="tts-playback-worker",
+        daemon=True,
+    )
+
+    # Start synthesis worker.
+    synthesis_thread = threading.Thread(
+        target=tts_synthesis_worker,
+        args=(text_queue, audio_queue, tts),
+        name="tts-synthesis-worker",
+        daemon=True,
+    )
+
+    playback_thread.start()
+    synthesis_thread.start()
+
+    buffer = ""
 
     try:
-
-        # -------------------------------
-        # Speech to Text
-        # -------------------------------
-
-        
-
-        text, detected_language = stt.transcribe(
-            audio_path
-        )
-
-        if not text or not text.strip():
-
-            print("[STT] No clear speech detected.")
-            return
-
-        print("\nYou:", text)
-        print("\nAssistant:")
-
-        # -------------------------------
-        # Select TTS language
-        # -------------------------------
-
-        tts_language = (
-            "hi" if detected_language == "hi" else "en"
-        )
-
-        # -------------------------------
-        # Start TTS worker
-        # -------------------------------
-
-        worker = threading.Thread(
-            target=tts_worker,
-            args=(audio_queue,),
-            daemon=True
-        )
-
-        worker.start()
-
-        # -------------------------------
-        # Groq LLM Streaming
-        # -------------------------------
-
-        buffer = ""
-
-       
-
+        # Groq token streaming.
         for token in brain.stream_ask(text):
-
             print(token, end="", flush=True)
-
             buffer += token
 
-            # Split complete sentences
-            parts = re.split(
-                r'(?<=[.!?।])\s+',
-                buffer
-            )
+            # Send complete sentences to TTS immediately.
+            parts = SENTENCE_BOUNDARY.split(buffer)
 
             if len(parts) > 1:
-
-                complete_sentences = parts[:-1]
-
-                buffer = parts[-1]
-
-                for sentence in complete_sentences:
-
+                for sentence in parts[:-1]:
                     sentence = sentence.strip()
 
                     if sentence:
+                        text_queue.put((sentence, tts_language))
 
-                        audio_queue.put(
-                            (sentence, tts_language)
-                        )
+                buffer = parts[-1]
 
-        # Remaining sentence
+        # Send remaining text.
         if buffer.strip():
+            text_queue.put((buffer.strip(), tts_language))
 
-            audio_queue.put(
-                (buffer.strip(), tts_language)
-            )
-
-    
-
-    except Exception as error:
-
-        print("\n[AI ERROR]:", repr(error))
+        print()
 
     finally:
+        # Finish synthesis after all sentences have been submitted.
+        text_queue.put(None)
+        text_queue.join()
+        synthesis_thread.join()
 
-        # -------------------------------
-        # Finish TTS processing
-        # -------------------------------
+        # Finish playback after all generated audio has played.
+        audio_queue.join()
+        playback_thread.join()
 
-        if worker is not None:
-
-            audio_queue.put(None)
-
-            audio_queue.join()
-
-            worker.join()
-
-        assistant_busy.clear()
-
-       
-        print("=" * 45)
+        print("-" * 45)
 
 
-# ==================================================
-# 5. RECORDING QUEUE
-# ==================================================
-
-def enqueue_speech(audio_path):
-
-    try:
-
-        speech_queue.put_nowait(audio_path)
-
-       
-
-    except queue.Full:
-
-        print(
-            "\n[QUEUE WARNING] Too many pending recordings."
-        )
-
-
-# ==================================================
-# 6. AI PROCESSING WORKER
-# ==================================================
-
-def speech_processing_worker():
-
-    
-
-    while not shutdown_event.is_set():
+def speech_processing_worker(
+    speech_queue,
+    shutdown_event,
+    assistant_busy,
+    stt,
+    brain,
+    tts,
+    playback_lock,
+):
+    while not shutdown_event.is_set() or not speech_queue.empty():
 
         try:
-
-            audio_path = speech_queue.get(
-                timeout=0.5
-            )
+            audio_path = speech_queue.get(timeout=0.25)
 
         except queue.Empty:
-
             continue
 
         try:
-
             if audio_path is None:
-                break
+                return
 
-            handle_speech(audio_path)
-
-        except Exception as error:
-
-            print(
-                "\n[PROCESSING ERROR]:",
-                repr(error)
+            handle_speech(
+                audio_path,
+                stt,
+                brain,
+                tts,
+                playback_lock,
             )
 
-        finally:
+        except Exception:
+            logger.exception("Speech-processing pipeline failed.")
 
+        finally:
+            assistant_busy.clear()
             speech_queue.task_done()
 
 
-# ==================================================
-# 7. START AI BACKGROUND THREAD
-# ==================================================
+def main():
+    configure_logging()
 
-ai_thread = threading.Thread(
-    target=speech_processing_worker,
-    daemon=True
-)
+    logger.info("Initializing AI Voice Assistant...")
 
-ai_thread.start()
+    stt = SpeechToText(model_size="small")
+    brain = AIBrain(model="openai/gpt-oss-20b")
+    tts = TextToSpeech(voice="ahana")
+    vad = VoiceActivityDetector()
 
+    speech_queue = queue.Queue(maxsize=SPEECH_QUEUE_SIZE)
 
-# ==================================================
-# 8. START VOICE ASSISTANT
-# ==================================================
+    playback_lock = threading.Lock()
+    assistant_busy = threading.Event()
+    shutdown_event = threading.Event()
 
-print("\n" + "=" * 50)
-print("        AI VOICE ASSISTANT READY")
-print("=" * 50)
+    def enqueue_speech(audio_path: Path):
+        try:
+            speech_queue.put_nowait(audio_path)
+            assistant_busy.set()
 
-print("Speak something.")
-print("Press CTRL+C to stop.\n")
+            logger.info(
+                "Queued user utterance: %s",
+                Path(audio_path).name,
+            )
 
+        except queue.Full:
+            logger.warning("Speech queue full; dropping %s", audio_path)
 
-try:
-
-    # Main thread continuously handles microphone
-    vad.process(
-        on_speech=enqueue_speech
+    worker = threading.Thread(
+        target=speech_processing_worker,
+        args=(
+            speech_queue,
+            shutdown_event,
+            assistant_busy,
+            stt,
+            brain,
+            tts,
+            playback_lock,
+        ),
+        name="speech-processing-worker",
+        daemon=True,
     )
 
-except KeyboardInterrupt:
+    worker.start()
 
-    print("\n\n[MAIN] Stop signal received.")
+    print("\n" + "=" * 48)
+    print("             AI VOICE ASSISTANT")
+    print("=" * 48)
+    print("Ready. Speak naturally. Press Ctrl+C to stop.\n")
 
-finally:
+    try:
+        vad.process(
+            on_speech=enqueue_speech,
+            assistant_busy=assistant_busy,
+            stop_event=shutdown_event,
+        )
 
-    shutdown_event.set()
+    except KeyboardInterrupt:
+        logger.info("Shutdown requested.")
 
-    print("[MAIN] Waiting for pending AI processing...")
+    finally:
+        shutdown_event.set()
 
-    if ai_thread.is_alive():
+        try:
+            speech_queue.put(None, timeout=2)
 
-        ai_thread.join(timeout=5)
+        except queue.Full:
+            logger.warning("Speech queue full during shutdown.")
 
-    print("[MAIN] Voice Assistant stopped.")
+        worker.join(timeout=120)
+
+        if worker.is_alive():
+            logger.warning("Speech worker did not stop within 120 seconds.")
+
+        logger.info("AI Voice Assistant stopped.")
+
+
+if __name__ == "__main__":
+    main()

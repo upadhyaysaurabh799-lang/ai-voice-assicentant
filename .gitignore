@@ -1,0 +1,29 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Generated audio and logs
+*.wav
+*.mp3
+*.log
+
+# Local caches / temporary files
+.cache/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+node_modules/
+dist/
+
+models/
+*.wav

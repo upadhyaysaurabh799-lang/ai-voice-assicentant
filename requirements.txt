@@ -1,0 +1,19 @@
+# Python 3.11 recommended (Mithi model requires Python >=3.10)
+# Install PyTorch separately if you need a platform-specific CUDA build.
+numpy>=1.26
+scipy>=1.11
+sounddevice>=0.4.6
+soundfile>=0.12
+torch>=2.4
+faster-whisper>=1.1
+silero-vad>=5.1
+groq>=0.11
+python-dotenv>=1.0
+transformers>=5.0
+safetensors>=0.4
+sentencepiece>=0.2
+misaki[en]>=0.9.4
+espeakng-loader>=0.2.4
+phonemizer-fork>=3.3.2
+spacy>=3.8
+num2words>=0.5
